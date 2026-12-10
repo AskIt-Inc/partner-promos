@@ -191,7 +191,6 @@ assert(source.includes("input?.addEventListener('input', () => setWeeklyAggregat
 assert(source.includes('? weeklyAggregateBannerSettings.title'), 'aggregate weekly post text must use the editable banner title');
 assert(source.includes('const pngDataUrl = await domtoimage.toPng(surface, {'), 'PNG export must capture the same surface updated by the banner renderer');
 assert(source.includes('width: pxW, height: pxH,'), 'the PNG renderer must use the configured 1440 × 1800 export dimensions');
-assert(source.includes('return isWeeklyCalendarCardLayout() ? addPngDpiMetadata(pngDataUrl, 300) : pngDataUrl;'), 'weekly exports must include 300-DPI metadata where supported');
 assert(source.includes('<div class="calendar-spotlight-band">'), 'the banner being rendered must be part of the exported card surface');
 
 const bannerSetterStart = source.indexOf('function setWeeklyAggregateBannerSetting');
@@ -1262,7 +1261,45 @@ const trimmedDpiPng = Buffer.from(
 assert.strictEqual(trimmedDpiPng.readUInt32BE(16), 1440, 'trimmed weekly exports must retain the full canvas width');
 assert.strictEqual(trimmedDpiPng.readUInt32BE(20), 1250, 'trimmed weekly exports must retain the measured content height');
 
-promoTermsChecks().then(() => {
+async function checkSharedPngCaptureDensity(isWeekly, width, height) {
+  const defaultDensity = Buffer.alloc(9);
+  defaultDensity.writeUInt32BE(3780, 0);
+  defaultDensity.writeUInt32BE(3780, 4);
+  defaultDensity[8] = 1;
+  const cardPng = Buffer.from(testPng);
+  cardPng.writeUInt32BE(width, 16);
+  cardPng.writeUInt32BE(height, 20);
+  const canvasPng = Buffer.concat([
+    cardPng.subarray(0, 33),
+    makePngChunk('pHYs', defaultDensity),
+    cardPng.subarray(33)
+  ]);
+  const canvasDataUrl = `data:image/png;base64,${canvasPng.toString('base64')}`;
+  const captureCardEnd = source.indexOf('\nasync function downloadPNG', dpiHelperEnd);
+  assert(captureCardEnd > dpiHelperEnd, 'PNG downloads must have a shared capture path');
+  const captureCard = new Function(
+    'document', 'surface', 'prepareImagesForExport', 'isMultiPresenterFacebookPromo',
+    'freezePreviewAdjustmentsForExport', 'isWeeklyCalendarCardLayout', 'domtoimage',
+    `${source.slice(dpiHelperStart, captureCardEnd)} return captureCard;`
+  )(
+    { styleSheets: [] },
+    { offsetWidth: width, offsetHeight: height, getBoundingClientRect: () => ({ width, height }) },
+    async () => () => {},
+    () => false,
+    () => () => {},
+    () => isWeekly,
+    { toPng: async () => canvasDataUrl }
+  );
+  const expectedDataUrl = `data:image/png;base64,${cardPng.toString('base64')}`;
+  assert.strictEqual(await captureCard(1, width, height), addPngDpiMetadata(expectedDataUrl, 300),
+    `${isWeekly ? 'Weekly' : 'Standard'} card captures must replace the canvas default with 300 DPI print metadata`);
+}
+
+Promise.all([
+  promoTermsChecks(),
+  checkSharedPngCaptureDensity(false, 1800, 1200),
+  checkSharedPngCaptureDensity(true, 1440, 1800)
+]).then(() => {
   console.log('upcoming searchable week picker, profile-image and session-title sizing, poster layouts, registration QR integrity, speaker data, timezone, DPI metadata, and export checks passed');
 }).catch(error => {
   console.error(error);
