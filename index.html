@@ -160,7 +160,7 @@ body {
 .controls select { padding-right: 28px; }
 .controls button.active { background: var(--maroon); color: #fff; }
 .control-divider { color: #999; font-weight: 700; }
-.btn-png   { background: #005EB8 !important; color: #fff !important; border-color: #005EB8 !important; }
+.btn-download { background: #005EB8 !important; color: #fff !important; border-color: #005EB8 !important; }
 
 .card-label {
   font-size: 11px; font-weight: 700; color: #999;
@@ -4390,7 +4390,8 @@ body[data-partner="vamp"] .session-back-title {
     <span class="weekly-pagination-label" id="weekly-pagination-label">Card 1 of 1</span>
     <button id="weekly-page-next" type="button">Next</button>
   </div>
-  <button class="btn-png" id="btn-download-png" onclick="downloadPNG()">&#8595; PNG</button>
+  <button class="btn-download" id="btn-download-png" type="button" data-export-format="png" onclick="downloadCard(this)">&#8595; PNG</button>
+  <button class="btn-download" id="btn-download-webp" type="button" data-export-format="webp" onclick="downloadCard(this)">&#8595; WebP</button>
 </div>
 
 <!-- PREVIEW WRAPPER -->
@@ -5358,6 +5359,7 @@ let selectedWeeklyIndication = 'Amyloidosis';
 let selectedWeeklyPage = 0;
 let weeklyPageLoadToken = 0;
 let weeklyCardPageReady = false;
+let cardExportInProgress = false;
 const weeklySessionAliasCache = new Map();
 const weeklySessionAliasPromises = new Map();
 const weeklyQrDataUrlCache = new Map();
@@ -9839,10 +9841,7 @@ function updateControlAvailability() {
     btn3x5.style.opacity = partnerBack || anyCalendarCard ? '0.45' : '';
     btn3x5.style.cursor = partnerBack || anyCalendarCard ? 'default' : '';
   }
-  const downloadButton = document.getElementById('btn-download-png');
-  if (downloadButton) {
-    downloadButton.disabled = weeklyCalendarCard && currentSide === 'front' && !weeklyCardPageReady;
-  }
+  updateDownloadAvailability();
 }
 
 initSideFontControls();
@@ -10459,9 +10458,10 @@ function getExportDimensions() {
   return { pxW: 1800, pxH: 1200, wIn: 6, hIn: 4, tag: '4x6', orientation: 'landscape' };
 }
 
-/* ── PNG export ── */
+/* ── Card image export ── */
 const EXPORT_IMAGE_DATA_URL_CACHE = new Map();
 const EXPORT_TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+let webpFallbackEncoder;
 
 function readBlobAsDataUrl(blob) {
   return new Promise((resolve, reject) => {
@@ -10538,6 +10538,19 @@ function freezePreviewAdjustmentsForExport(root) {
   return () => restorers.reverse().forEach(restore => restore());
 }
 
+async function encodeWebpFallback(canvas) {
+  // Browsers without a native WebP encoder can still export from the same canvas.
+  if (!webpFallbackEncoder) {
+    const codecBase = 'https://cdn.jsdelivr.net/npm/@jsquash/webp@1.5.0/';
+    const { default: encode, init } = await import(codecBase + 'encode.js/+esm');
+    await init({ locateFile: filename => codecBase + 'codec/enc/' + filename });
+    webpFallbackEncoder = encode;
+  }
+  const imageData = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+  const bytes = await webpFallbackEncoder(imageData, { lossless: 1 });
+  return readBlobAsDataUrl(new Blob([bytes], { type: 'image/webp' }));
+}
+
 function addPngDpiMetadata(dataUrl, dpi = 300) {
   const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/i.exec(String(dataUrl || ''));
   if (!match || typeof atob !== 'function' || typeof btoa !== 'function') return dataUrl;
@@ -10612,7 +10625,7 @@ function addPngDpiMetadata(dataUrl, dpi = 300) {
   }
 }
 
-async function captureCard(scale, pxW, pxH) {
+async function captureCard(scale, pxW, pxH, format = 'png') {
   // dom-to-image-more scans ALL document.styleSheets for @font-face rules and
   // tries to fetch each font URL. Chrome/Firefox extension stylesheets inject
   // @font-face rules pointing to chrome-extension:// URLs which return
@@ -10670,7 +10683,7 @@ async function captureCard(scale, pxW, pxH) {
     const bounds = surface.getBoundingClientRect();
     const renderWidth = isWeeklyCalendarCardLayout() ? bounds.width : surface.offsetWidth;
     const renderHeight = isWeeklyCalendarCardLayout() ? bounds.height : surface.offsetHeight;
-    const pngDataUrl = await domtoimage.toPng(surface, {
+    const canvas = await domtoimage.toCanvas(surface, {
       width: pxW, height: pxH,
       disableEmbedFonts: true,
       style: {
@@ -10680,8 +10693,12 @@ async function captureCard(scale, pxW, pxH) {
         height: renderHeight + 'px'
       }
     });
+    if (format === 'webp') {
+      const webpDataUrl = canvas.toDataURL('image/webp', 1);
+      return webpDataUrl.startsWith('data:image/webp;base64,') ? webpDataUrl : encodeWebpFallback(canvas);
+    }
     // Canvas encoders may omit print density or default to 96 DPI.
-    return addPngDpiMetadata(pngDataUrl);
+    return addPngDpiMetadata(canvas.toDataURL());
   } finally {
     restorePreviewAdjustments();
     restoreExportQrSize();
@@ -10693,22 +10710,35 @@ async function captureCard(scale, pxW, pxH) {
   }
 }
 
-async function downloadPNG() {
-  const btn   = document.getElementById('btn-download-png');
-  const cfg   = getExportDimensions();
-  const renderWidth = isWeeklyCalendarCardLayout() ? surface.getBoundingClientRect().width : surface.offsetWidth;
-  const scale = cfg.pxW / renderWidth;
-  btn.textContent = 'Exporting…'; btn.disabled = true;
+function updateDownloadAvailability() {
+  const weeklyFrontPending = isWeeklyCalendarCardLayout() && currentSide === 'front' && !weeklyCardPageReady;
+  document.querySelectorAll('[data-export-format]').forEach(button => {
+    button.disabled = cardExportInProgress || weeklyFrontPending;
+  });
+}
+
+async function downloadCard(button) {
+  if (button.disabled || cardExportInProgress) return;
+  const format = button.dataset.exportFormat;
+  const originalLabel = button.textContent;
+  cardExportInProgress = true;
+  button.textContent = 'Exporting…';
+  updateDownloadAvailability();
   try {
-    const dataUrl = await captureCard(scale, cfg.pxW, cfg.pxH);
-    const a = document.createElement('a');
-    a.download = `facebook-promo-${getExportPartnerSlug()}-${getLayoutTag()}-${currentSide}-${cfg.tag}-${getExportTimestamp()}.png`;
-    a.href = dataUrl; a.click();
-  } catch(e) { alert('PNG export failed: ' + e.message); }
-  finally {
-    btn.textContent = '↓ PNG';
-    if (isWeeklyCalendarCardLayout()) updateControlAvailability();
-    else btn.disabled = false;
+    const cfg = getExportDimensions();
+    const renderWidth = isWeeklyCalendarCardLayout() ? surface.getBoundingClientRect().width : surface.offsetWidth;
+    const filename = `facebook-promo-${getExportPartnerSlug()}-${getLayoutTag()}-${currentSide}-${cfg.tag}-${getExportTimestamp()}.${format}`;
+    const dataUrl = await captureCard(cfg.pxW / renderWidth, cfg.pxW, cfg.pxH, format);
+    const link = document.createElement('a');
+    link.download = filename;
+    link.href = dataUrl;
+    link.click();
+  } catch (error) {
+    alert(`${format === 'webp' ? 'WebP' : 'PNG'} export failed: ${error.message}`);
+  } finally {
+    cardExportInProgress = false;
+    button.textContent = originalLabel;
+    updateDownloadAvailability();
   }
 }
 
