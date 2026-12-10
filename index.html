@@ -10680,7 +10680,8 @@ async function captureCard(scale, pxW, pxH) {
         height: renderHeight + 'px'
       }
     });
-    return isWeeklyCalendarCardLayout() ? addPngDpiMetadata(pngDataUrl, 300) : pngDataUrl;
+    // Canvas encoders may omit print density or default to 96 DPI.
+    return addPngDpiMetadata(pngDataUrl);
   } finally {
     restorePreviewAdjustments();
     restoreExportQrSize();
