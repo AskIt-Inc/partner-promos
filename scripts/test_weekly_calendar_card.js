@@ -1,5 +1,6 @@
 const assert = require('assert');
 const fs = require('fs');
+const vm = require('vm');
 
 const source = fs.readFileSync('index.html', 'utf8');
 const partnerHelperStart = source.indexOf('function normalizeWeeklyCalendarPartnerTids');
@@ -189,8 +190,7 @@ assert(source.includes('id="weekly-banner-title" type="text"'));
 assert(source.includes('id="weekly-banner-color" type="color"'));
 assert(source.includes("input?.addEventListener('input', () => setWeeklyAggregateBannerSetting(key, input.value))"), 'banner input changes must be wired to the live preview updater');
 assert(source.includes('? weeklyAggregateBannerSettings.title'), 'aggregate weekly post text must use the editable banner title');
-assert(source.includes('const pngDataUrl = await domtoimage.toPng(surface, {'), 'PNG export must capture the same surface updated by the banner renderer');
-assert(source.includes('width: pxW, height: pxH,'), 'the PNG renderer must use the configured 1440 × 1800 export dimensions');
+assert(source.includes('const canvas = await domtoimage.toCanvas(surface, {'), 'image export must capture the same surface updated by the banner renderer');
 assert(source.includes('<div class="calendar-spotlight-band">'), 'the banner being rendered must be part of the exported card surface');
 
 const bannerSetterStart = source.indexOf('function setWeeklyAggregateBannerSetting');
@@ -1261,7 +1261,7 @@ const trimmedDpiPng = Buffer.from(
 assert.strictEqual(trimmedDpiPng.readUInt32BE(16), 1440, 'trimmed weekly exports must retain the full canvas width');
 assert.strictEqual(trimmedDpiPng.readUInt32BE(20), 1250, 'trimmed weekly exports must retain the measured content height');
 
-async function checkSharedPngCaptureDensity(isWeekly, width, height) {
+async function checkSharedCardDownloads(isWeekly, width, height) {
   const defaultDensity = Buffer.alloc(9);
   defaultDensity.writeUInt32BE(3780, 0);
   defaultDensity.writeUInt32BE(3780, 4);
@@ -1275,30 +1275,97 @@ async function checkSharedPngCaptureDensity(isWeekly, width, height) {
     cardPng.subarray(33)
   ]);
   const canvasDataUrl = `data:image/png;base64,${canvasPng.toString('base64')}`;
-  const captureCardEnd = source.indexOf('\nasync function downloadPNG', dpiHelperEnd);
-  assert(captureCardEnd > dpiHelperEnd, 'PNG downloads must have a shared capture path');
-  const captureCard = new Function(
-    'document', 'surface', 'prepareImagesForExport', 'isMultiPresenterFacebookPromo',
-    'freezePreviewAdjustmentsForExport', 'isWeeklyCalendarCardLayout', 'domtoimage',
-    `${source.slice(dpiHelperStart, captureCardEnd)} return captureCard;`
-  )(
-    { styleSheets: [] },
-    { offsetWidth: width, offsetHeight: height, getBoundingClientRect: () => ({ width, height }) },
-    async () => () => {},
-    () => false,
-    () => () => {},
-    () => isWeekly,
-    { toPng: async () => canvasDataUrl }
+  const webpDataUrl = 'data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA4AAAAvAAAAAAcQEf0PRET/Aw==';
+  const downloadEnd = source.indexOf('\n/* ═', source.indexOf('async function downloadCard', dpiHelperEnd));
+  assert(downloadEnd > dpiHelperEnd, 'card downloads must have a shared capture path');
+  const pngButton = { dataset: { exportFormat: 'png' }, textContent: '↓ PNG', disabled: false };
+  const webpButton = { dataset: { exportFormat: 'webp' }, textContent: '↓ WebP', disabled: false };
+  const buttons = [pngButton, webpButton];
+  const downloads = [];
+  const alerts = [];
+  let webpSupported = true;
+  let fallbackAvailable = true;
+  let fallbackCalls = 0;
+  const surface = { offsetWidth: width, offsetHeight: height, getBoundingClientRect: () => ({ width, height }) };
+  const context = {
+    atob, btoa, cardExportInProgress: false, currentSide: 'front', weeklyCardPageReady: true,
+    document: {
+      styleSheets: [],
+      querySelectorAll: () => buttons,
+      createElement: () => ({ click() { downloads.push({ filename: this.download, dataUrl: this.href }); } })
+    },
+    surface,
+    prepareImagesForExport: async () => () => {},
+    freezePreviewAdjustmentsForExport: () => () => {},
+    isMultiPresenterFacebookPromo: () => false,
+    isWeeklyCalendarCardLayout: () => isWeekly,
+    getExportDimensions: () => ({ pxW: width, pxH: height, tag: 'card-size' }),
+    getExportPartnerSlug: () => 'partner',
+    getLayoutTag: () => 'layout',
+    getExportTimestamp: () => 'timestamp',
+    alert: message => alerts.push(message),
+    async encodeWebpFallback() {
+      fallbackCalls += 1;
+      if (!fallbackAvailable) throw new Error('WebP encoder unavailable.');
+      return webpDataUrl;
+    },
+    domtoimage: {
+      async toCanvas(node, options) {
+        assert.strictEqual(node, surface);
+        assert.deepStrictEqual([options.width, options.height], [width, height]);
+        assert(buttons.every(button => button.disabled), 'both formats must be locked during capture');
+        return {
+          toDataURL(type, quality) {
+            if (type !== 'image/webp') return canvasDataUrl;
+            assert.strictEqual(quality, 1);
+            return webpSupported ? webpDataUrl : canvasDataUrl;
+          }
+        };
+      }
+    }
+  };
+  const { downloadCard, updateDownloadAvailability } = vm.runInNewContext(
+    `${source.slice(dpiHelperStart, downloadEnd)}\n({ downloadCard, updateDownloadAvailability });`, context
   );
+
+  if (isWeekly) {
+    context.weeklyCardPageReady = false;
+    updateDownloadAvailability();
+    assert(buttons.every(button => button.disabled), 'neither format may download an empty weekly front');
+    await downloadCard(webpButton);
+    assert.strictEqual(downloads.length, 0);
+    context.weeklyCardPageReady = true;
+    updateDownloadAvailability();
+  }
+
   const expectedDataUrl = `data:image/png;base64,${cardPng.toString('base64')}`;
-  assert.strictEqual(await captureCard(1, width, height), addPngDpiMetadata(expectedDataUrl, 300),
-    `${isWeekly ? 'Weekly' : 'Standard'} card captures must replace the canvas default with 300 DPI print metadata`);
+  const filename = 'facebook-promo-partner-layout-front-card-size-timestamp';
+  await downloadCard(pngButton);
+  await downloadCard(webpButton);
+  assert.deepStrictEqual(downloads, [
+    { filename: `${filename}.png`, dataUrl: addPngDpiMetadata(expectedDataUrl, 300) },
+    { filename: `${filename}.webp`, dataUrl: webpDataUrl }
+  ]);
+  assert.deepStrictEqual(alerts, []);
+  assert.strictEqual(fallbackCalls, 0, 'a native WebP export must not load the fallback encoder');
+
+  webpSupported = false;
+  await downloadCard(webpButton);
+  assert.strictEqual(fallbackCalls, 1, 'a browser returning PNG for WebP must use the fallback encoder');
+  assert.deepStrictEqual(downloads[2], { filename: `${filename}.webp`, dataUrl: webpDataUrl });
+
+  fallbackAvailable = false;
+  await downloadCard(webpButton);
+  assert.strictEqual(downloads.length, 3, 'a failed fallback must not save PNG bytes under a WebP extension');
+  assert.match(alerts[0], /WebP encoder unavailable/);
+  assert(buttons.every(button => !button.disabled), 'both download formats must recover after an export error');
+  assert.strictEqual(webpButton.textContent, '↓ WebP');
 }
 
 Promise.all([
   promoTermsChecks(),
-  checkSharedPngCaptureDensity(false, 1800, 1200),
-  checkSharedPngCaptureDensity(true, 1440, 1800)
+  checkSharedCardDownloads(false, 1800, 1200),
+  checkSharedCardDownloads(true, 1440, 1800)
 ]).then(() => {
   console.log('upcoming searchable week picker, profile-image and session-title sizing, poster layouts, registration QR integrity, speaker data, timezone, DPI metadata, and export checks passed');
 }).catch(error => {
